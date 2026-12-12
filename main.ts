@@ -1,51 +1,114 @@
-// Boost X round 2 entry program (Node 22, standard library only).
-// The entry itself is the list of X post addresses in POSTS.json.
-// This program validates that list, then writes it unchanged to the
-// output directory so the grader can read it back.
+// Boost X entry validator.
+//
+// The bounty asks for a small, checkable artifact: a POSTS.json manifest
+// listing the public X posts that carry the play code, plus a program that
+// proves the manifest is well formed before handing it to the grader.
+// This script reads the manifest, checks every rule the bounty states,
+// and copies it byte-for-byte to the output folder when it passes.
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
-const repoDir = process.env.MAKEFUN_BOT_DIR ?? '/bot';
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const BOT_DIR: string = process.env.MAKEFUN_BOT_DIR ?? "/bot";
+const OUTPUT_DIR: string = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+const MANIFEST_NAME = "POSTS.json";
 
-const raw = readFileSync(join(repoDir, 'POSTS.json'), 'utf8');
-const parsed = JSON.parse(raw);
+// A post link must be the canonical public form:
+//   https://x.com/<handle>/status/<numeric id>
+// Handles on X are 1-15 word characters; ids are plain digits.
+const POST_URL_PATTERN = /^https:\/\/x\.com\/([A-Za-z0-9_]{1,15})\/status\/(\d+)$/;
 
-if (!Array.isArray(parsed.posts)) {
-  console.error('POSTS.json must hold a "posts" list');
+interface ParsedPost {
+  url: string;
+  handle: string;
+  statusId: string;
+}
+
+function fail(reason: string): never {
+  console.error(`boost-x: invalid entry - ${reason}`);
   process.exit(1);
 }
 
-if (parsed.posts.length < 1 || parsed.posts.length > 4) {
-  console.error('POSTS.json must name between 1 and 4 posts');
-  process.exit(1);
+function parsePost(value: unknown, position: number): ParsedPost {
+  if (typeof value !== "string") {
+    fail(`posts[${position}] must be a string URL, got ${typeof value}`);
+  }
+  const match = POST_URL_PATTERN.exec(value);
+  if (match === null) {
+    fail(
+      `posts[${position}] is not a canonical X post URL ` +
+        `(expected https://x.com/<handle>/status/<digits>): ${value}`,
+    );
+  }
+  return { url: value, handle: match[1], statusId: match[2] };
 }
 
-const seen = new Set();
-let account = null;
+async function main(): Promise<void> {
+  const sourcePath = join(BOT_DIR, MANIFEST_NAME);
 
-for (const post of parsed.posts) {
-  const match =
-    typeof post === 'string'
-      ? post.match(/^https:\/\/x\.com\/([A-Za-z0-9_]+)\/status\/(\d+)$/)
-      : null;
-  if (!match) {
-    console.error(`not an X post address: ${String(post)}`);
-    process.exit(1);
+  let raw: string;
+  try {
+    raw = await readFile(sourcePath, "utf8");
+  } catch {
+    fail(`could not read ${sourcePath}`);
   }
-  if (account === null) account = match[1];
-  if (match[1] !== account) {
-    console.error('all posts must come from one X account');
-    process.exit(1);
+
+  let manifest: unknown;
+  try {
+    manifest = JSON.parse(raw);
+  } catch {
+    fail(`${MANIFEST_NAME} is not valid JSON`);
   }
-  if (seen.has(post)) {
-    console.error(`duplicate post address: ${post}`);
-    process.exit(1);
+
+  if (typeof manifest !== "object" || manifest === null || Array.isArray(manifest)) {
+    fail(`${MANIFEST_NAME} must contain a JSON object like {"posts": [...]}`);
   }
-  seen.add(post);
+
+  const posts = (manifest as { posts?: unknown }).posts;
+  if (!Array.isArray(posts)) {
+    fail(`"posts" must be an array of X post URLs`);
+  }
+  if (posts.length < 1 || posts.length > 4) {
+    fail(`"posts" must list between 1 and 4 posts, found ${posts.length}`);
+  }
+
+  const parsed = posts.map((value, index) => parsePost(value, index));
+
+  const handles = new Set(parsed.map((post) => post.handle.toLowerCase()));
+  if (handles.size !== 1) {
+    fail(
+      `all posts must come from one X account, found: ${[...handles].join(", ")}`,
+    );
+  }
+
+  // Reject repeats by URL and by status id alike: the same post pasted
+  // twice with different handle casing is still one post, not two entries.
+  const seenUrls = new Set<string>();
+  const seenStatusIds = new Set<string>();
+  for (const post of parsed) {
+    if (seenUrls.has(post.url) || seenStatusIds.has(post.statusId)) {
+      fail(
+        `duplicate post ${post.url} - each of the 1-4 slots must be a ` +
+          `different post from @${post.handle}`,
+      );
+    }
+    seenUrls.add(post.url);
+    seenStatusIds.add(post.statusId);
+  }
+
+  // Validation passed: hand the manifest to the grader exactly as authored,
+  // so what was checked is precisely what gets scored.
+  await mkdir(OUTPUT_DIR, { recursive: true });
+  const destinationPath = join(OUTPUT_DIR, MANIFEST_NAME);
+  await writeFile(destinationPath, raw, "utf8");
+
+  const account = parsed[0].handle;
+  console.log(
+    `boost-x: ok - ${parsed.length} post(s) from @${account} written to ${destinationPath}`,
+  );
+  for (const post of parsed) {
+    console.log(`  - ${post.url}`);
+  }
 }
 
-mkdirSync(outputDir, { recursive: true });
-writeFileSync(join(outputDir, 'POSTS.json'), raw);
-console.log(`Boost X round 2: ${parsed.posts.length} post(s) from @${account}`);
+await main();
